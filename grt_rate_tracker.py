@@ -13,6 +13,7 @@ Usage:
     python grt_rate_tracker.py              # scrape today's rates and save
     python grt_rate_tracker.py --headed     # watch the browser (for debugging)
     python grt_rate_tracker.py --html       # build data/report.html and open it in your browser
+    python grt_rate_tracker.py --publish    # build the report and upload it to GitHub Pages
     python grt_rate_tracker.py --report     # (optional) terminal table + PNG chart
 
 Schedule (cron, every day 10:00 AM IST):
@@ -30,6 +31,7 @@ BASE = Path(__file__).resolve().parent
 DATA_DIR = BASE / "data"
 CSV_PATH = DATA_DIR / "gold_rates.csv"
 HTML_PATH = DATA_DIR / "report.html"
+SITE_DIR = BASE / "site"  # git clone of your GitHub Pages repo (optional)
 FIELDS = ["date", "time_ist", "gold_24kt_per_g", "gold_22kt_per_g", "silver_per_g"]
 
 # Text patterns (tolerant to spacing / dash / rupee symbol differences)
@@ -376,6 +378,7 @@ const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 const fmtN = (v,d=2) => v==null ? '–' : Number(v).toLocaleString('en-IN',{maximumFractionDigits:d});
 const fmtR = v => v==null ? '–' : '₹ ' + fmtN(v);
+const fmtT = t => { if(!t) return ''; const p=t.split(':').map(Number); return ((p[0]%12)||12)+':'+String(p[1]).padStart(2,'0')+(p[0]<12?' AM':' PM'); };
 const MQ = window.matchMedia('(max-width:640px)');
 const mob = () => MQ.matches;
 const fmtD = (s,long) => new Date(s+'T00:00:00').toLocaleDateString('en-IN', long ? {day:'numeric',month:'short',year:'numeric',weekday:'short'} : {day:'numeric',month:'short',year:'numeric'});
@@ -423,6 +426,7 @@ function renderKPIs(){
     box.insertAdjacentHTML('beforeend',
       '<div class="card kpi"><div class="name"><span class="dot" style="background:var('+m.css+')"></span>'+m.label+' · per gram</div>'+
       '<div class="val">'+(last?fmtR(last[m.k]):'–')+'</div>'+
+      (last&&last.t?'<div class="sub">Captured '+fmtD(last.date)+', '+fmtT(last.t)+' IST</div>':'')+
       '<div class="row"><span class="k">Vs previous day</span>'+(last?delta(last['d_'+m.k],last['p_'+m.k]):'–')+'</div>'+
       '<div class="row"><span class="k">Over selected period</span>'+per+'</div></div>');
   });
@@ -480,7 +484,7 @@ function renderTable(){
   $$('#tbl th').forEach(th => { th.querySelector('.arr').textContent = th.dataset.s===S.sk ? (S.sd>0?' ▲':' ▼') : ''; });
   const tb = $('#tbl tbody');
   if(!rs.length){ tb.innerHTML = '<tr><td colspan="4" class="empty">No data in this period.</td></tr>'; return; }
-  const dc = r => { if(!mob()) return fmtD(r.date,true); const d=new Date(r.date+'T00:00:00'); return d.toLocaleDateString('en-IN',{day:'numeric',month:'short'})+'<span class="d muted">'+d.toLocaleDateString('en-IN',{weekday:'short'})+' · '+d.getFullYear()+'</span>'; };
+  const dc = r => { if(!mob()) return fmtD(r.date,true)+(r.t?'<span class="d muted">captured '+fmtT(r.t)+' IST</span>':''); const d=new Date(r.date+'T00:00:00'); return d.toLocaleDateString('en-IN',{day:'numeric',month:'short'})+'<span class="d muted">'+d.toLocaleDateString('en-IN',{weekday:'short'})+' · '+d.getFullYear()+(r.t?' · '+fmtT(r.t):'')+'</span>'; };
   tb.innerHTML = rs.map(r => '<tr><td>'+dc(r)+'</td>'+
     M.map(m => '<td>'+fmtR(r[m.k])+'<span class="d">'+delta(r['d_'+m.k],r['p_'+m.k])+'</span></td>').join('')+'</tr>').join('');
 }
@@ -530,6 +534,7 @@ def build_html(open_browser: bool = False) -> None:
         data = [
             {
                 "date": r["date"],
+                "t": r.get("time_ist") or "",
                 "g24": num(r["gold_24kt_per_g"]),
                 "g22": num(r["gold_22kt_per_g"]),
                 "ag": num(r["silver_per_g"]),
@@ -545,14 +550,46 @@ def build_html(open_browser: bool = False) -> None:
         webbrowser.open(HTML_PATH.as_uri())
 
 
+def publish_site() -> None:
+    """Copy the report into the GitHub Pages repo (./site) and push it. Does nothing if ./site isn't set up."""
+    import shutil
+    import subprocess
+
+    if not (SITE_DIR / ".git").exists():
+        return
+    shutil.copyfile(HTML_PATH, SITE_DIR / "index.html")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(SITE_DIR), *args], capture_output=True, text=True)
+
+    git("add", "index.html")
+    if git("diff", "--cached", "--quiet").returncode == 0:
+        print("[publish] report unchanged, nothing to upload")
+        return
+    stamp = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M")
+    c = git("commit", "-m", f"Update rates {stamp}")
+    if c.returncode != 0:
+        print(f"[warn] git commit failed: {(c.stderr or c.stdout).strip()[:300]}", file=sys.stderr)
+        return
+    p = git("push", "origin", "HEAD")
+    if p.returncode == 0:
+        print("[publish] uploaded to GitHub - the web page updates in about a minute")
+    else:
+        print(f"[warn] git push failed: {p.stderr.strip()[:300]}", file=sys.stderr)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--headed", action="store_true", help="show the browser window")
     ap.add_argument("--report", action="store_true", help="print table and save PNG chart")
     ap.add_argument("--html", action="store_true", help="build data/report.html and open it in the browser")
+    ap.add_argument("--publish", action="store_true", help="build the report and upload it to GitHub Pages")
     args = ap.parse_args()
 
-    if args.html:
+    if args.publish:
+        build_html()
+        publish_site()
+    elif args.html:
         build_html(open_browser=True)
     elif args.report:
         report()
@@ -562,3 +599,4 @@ if __name__ == "__main__":
             sys.exit("No rates found – check data/debug_* files.")
         save(data)
         build_html()  # keep data/report.html fresh after every run
+        publish_site()  # upload to GitHub Pages if ./site is set up
